@@ -504,3 +504,27 @@ fn test_geth_calltracer_nested_revert() {
     assert!(top_call.error.is_some(), "Top call should have an error");
     assert!(top_call.revert_reason.is_some(), "Top call should have a revert reason");
 }
+
+#[test]
+fn failed_root_drops_logs_and_only_top_call_omits_selfdestruct() {
+    use revm::interpreter::InstructionResult;
+    use revm_inspectors::tracing::{types::CallTraceNode, GethTraceBuilder};
+
+    for status in
+        [InstructionResult::Stop, InstructionResult::Revert, InstructionResult::SelfDestruct]
+    {
+        let mut node = CallTraceNode::default();
+        node.trace.status = Some(status);
+        node.logs.push(Default::default());
+        let builder = GethTraceBuilder::new(vec![node]);
+        for only_top in [false, true] {
+            let opts = CallConfig { with_log: Some(true), only_top_call: Some(only_top) };
+            let frame = builder.geth_call_traces(opts, 21000);
+            assert_eq!(frame.logs.len(), usize::from(status.is_ok()));
+            assert_eq!(
+                frame.calls.len(),
+                usize::from(!only_top && status == InstructionResult::SelfDestruct)
+            );
+        }
+    }
+}
