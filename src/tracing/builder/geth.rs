@@ -168,17 +168,18 @@ impl<'a> GethTraceBuilder<'a> {
         let include_logs = opts.with_log.unwrap_or_default();
         // first fill up the root
         let main_trace_node = &self.nodes[0];
-        let mut root_call_frame = main_trace_node.geth_empty_call_frame(include_logs);
+        let mut root_call_frame = main_trace_node
+            .geth_empty_call_frame(include_logs && !main_trace_node.trace.is_error());
         root_call_frame.gas_used = U256::from(gas_used);
+
+        if opts.only_top_call.unwrap_or_default() {
+            return root_call_frame;
+        }
 
         // selfdestructs are not recorded as individual call traces but are derived from
         // the call trace and are added as additional `CallFrame` objects to the parent call
         if let Some(selfdestruct) = main_trace_node.geth_selfdestruct_call_trace() {
             root_call_frame.calls.push(selfdestruct);
-        }
-
-        if opts.only_top_call.unwrap_or_default() {
-            return root_call_frame;
         }
 
         // fill all the call frames in the root call frame with the recorded traces.
@@ -308,14 +309,23 @@ impl<'a> GethTraceBuilder<'a> {
 
             let pre_code = code_enabled.then(|| load_account_code(&db, &db_acc)).flatten();
 
-            let mut pre_state =
-                AccountState::from_account_info(db_acc.nonce, db_acc.balance, pre_code);
-
             let mut post_state = AccountState::from_account_info(
                 changed_acc.info.nonce,
                 changed_acc.info.balance,
-                changed_acc.info.code.as_ref().map(|code| code.original_bytes()),
+                code_enabled
+                    .then(|| {
+                        if changed_acc.info.code_hash == db_acc.code_hash {
+                            pre_code.clone()
+                        } else {
+                            // Note: the changed account from the state output always holds the code
+                            changed_acc.info.code.as_ref().map(|code| code.original_bytes())
+                        }
+                    })
+                    .flatten(),
             );
+
+            let mut pre_state =
+                AccountState::from_account_info(db_acc.nonce, db_acc.balance, pre_code);
 
             // handle storage changes
             if storage_enabled {
@@ -332,10 +342,9 @@ impl<'a> GethTraceBuilder<'a> {
             }
 
             state_diff.pre.insert(addr, pre_state);
-            state_diff.post.insert(addr, post_state);
 
             // determine the change type
-            let pre_change = if changed_acc.is_created() {
+            let pre_change = if changed_acc.is_created() && db_acc.is_empty() {
                 AccountChangeKind::Create
             } else {
                 AccountChangeKind::Modify
@@ -347,6 +356,11 @@ impl<'a> GethTraceBuilder<'a> {
             };
 
             account_change_kinds.insert(addr, (pre_change, post_change));
+
+            // Don't insert selfdestructed accounts into post state
+            if !changed_acc.is_selfdestructed() {
+                state_diff.post.insert(addr, post_state);
+            }
         }
 
         // ensure we're only keeping changed entries

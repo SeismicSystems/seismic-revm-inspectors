@@ -5,7 +5,7 @@ use crate::tracing::{
     TracingInspectorConfig,
 };
 use alloc::{collections::VecDeque, string::ToString, vec, vec::Vec};
-use alloy_primitives::{map::HashSet, Address, U256, U64};
+use alloy_primitives::{map::HashSet, Address, U64};
 use alloy_rpc_types_eth::TransactionInfo;
 use alloy_rpc_types_trace::parity::*;
 use core::iter::Peekable;
@@ -529,31 +529,41 @@ where
     DB: DatabaseRef,
 {
     for (addr, changed_acc) in account_diffs.into_iter() {
-        // if the account was selfdestructed and created during the transaction, we can ignore it
-        if changed_acc.is_selfdestructed() && changed_acc.is_created() {
+        let addr = *addr;
+        let db_acc = db.basic_ref(addr)?;
+
+        // An account created and destroyed in this transaction has no net change unless it
+        // already existed, for example with a prefunded balance.
+        if changed_acc.is_selfdestructed() && db_acc.is_none() {
             continue;
         }
 
-        let addr = *addr;
+        let existed = db_acc.is_some();
+        let db_acc = db_acc.unwrap_or_default();
         let entry = state_diff.entry(addr).or_default();
 
-        // we need to fetch the account from the db
-        let db_acc = db.basic_ref(addr)?.unwrap_or_default();
+        // Revm only sets this flag for actual deletions under the active fork rules.
+        if changed_acc.is_selfdestructed() {
+            entry.balance = Delta::Removed(db_acc.balance);
+            entry.nonce = Delta::Removed(U64::from(db_acc.nonce));
+            entry.code = Delta::Removed(load_account_code(&db, &db_acc).unwrap_or_default());
+            // Deletion wipes all storage, which the removed account implies, so no slot is
+            // listed: the state map holds only the slots this transaction accessed, and
+            // DatabaseRef cannot enumerate the rest.
+            continue;
+        }
 
-        // we check if this account was created during the transaction
-        // where the smart contract was not touched before being created (no balance)
-        if changed_acc.is_created() && db_acc.balance == U256::ZERO {
-            // This only applies to newly created accounts without balance
-            // A non existing touched account (e.g. `to` that does not exist) is excluded here
+        // An absent prestate account is added if it has nonempty final state or
+        // the EVM marked it created (which can preserve an empty account).
+        if !existed && (changed_acc.is_created() || !changed_acc.is_empty()) {
             entry.balance = Delta::Added(changed_acc.info.balance);
             entry.nonce = Delta::Added(U64::from(changed_acc.info.nonce));
 
-            // accounts without code are marked as added
+            // Empty code is still marked as added for a new account.
             let account_code = load_account_code(&db, &changed_acc.info).unwrap_or_default();
             entry.code = Delta::Added(account_code);
 
-            // new storage values are marked as added,
-            // however we're filtering changed here to avoid adding entries for the zero value
+            // Only changed slots are added; unchanged zero-valued slots are omitted.
             for (key, slot) in changed_acc.storage.iter().filter(|(_, slot)| slot.is_changed()) {
                 if filter_private_storage && slot.present_value.is_private {
                     continue;
@@ -561,9 +571,8 @@ where
                 entry.storage.insert((*key).into(), Delta::Added(slot.present_value.value.into()));
             }
         } else {
-            // we check if this account was created during the transaction
-            // where the smart contract was touched before being created (has balance)
-            if changed_acc.is_created() {
+            // EIP-7702 can change code without creating the account, even if execution reverts.
+            if db_acc.code_hash != changed_acc.info.code_hash {
                 let original_account_code = load_account_code(&db, &db_acc).unwrap_or_default();
                 let present_account_code =
                     load_account_code(&db, &changed_acc.info).unwrap_or_default();

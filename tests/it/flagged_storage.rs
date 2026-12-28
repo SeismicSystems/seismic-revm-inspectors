@@ -825,3 +825,43 @@ fn test_parity_statediff_private_storage_e2e() {
     let entry = diff_unfiltered.0.get(&contract_addr).expect("contract should be in diff");
     assert!(!entry.storage.is_empty(), "private slot must be visible when filter disabled in e2e");
 }
+
+#[test]
+fn prefunded_creation_preserves_prestate_and_respects_disable_code() {
+    use revm::state::Bytecode;
+    let mut state = make_state_single(ADDR, 1, U256::ONE, vec![], AccountStatus::Created);
+    let account = state.get_mut(&ADDR).unwrap();
+    account.info = account.info.clone().with_code(Bytecode::new_legacy(vec![0x00].into()));
+    let result = make_result_and_state(state);
+    let db = make_db(ADDR, 0, U256::ONE);
+    let opts = PreStateConfig { disable_code: Some(true), ..diff_config() };
+    let frame = revm_inspectors::tracing::GethTraceBuilder::new(vec![])
+        .geth_prestate_traces(&result, &opts, &db)
+        .unwrap();
+    let PreStateFrame::Diff(diff) = frame else { panic!("expected Diff") };
+    assert!(diff.pre.contains_key(&ADDR));
+    assert!(diff.post[&ADDR].code.is_none());
+}
+
+#[test]
+fn parity_diff_distinguishes_new_recipients_and_deleted_prefunded_accounts() {
+    let state = make_state_single(ADDR, 0, U256::ONE, vec![], AccountStatus::Touched);
+    let mut diff = StateDiff::default();
+    populate_state_diff(&mut diff, EmptyDB::default(), state.iter(), true).unwrap();
+    assert_eq!(diff.0[&ADDR].balance, Delta::Added(U256::ONE));
+
+    let state = make_state_single(
+        ADDR,
+        0,
+        U256::ZERO,
+        vec![(
+            SLOT_0,
+            EvmStorageSlot::new_changed(FlaggedStorage::private(42u64), FlaggedStorage::ZERO, 0),
+        )],
+        AccountStatus::Created | AccountStatus::SelfDestructed,
+    );
+    let mut diff = StateDiff::default();
+    populate_state_diff(&mut diff, make_db(ADDR, 0, U256::ONE), state.iter(), true).unwrap();
+    assert_eq!(diff.0[&ADDR].balance, Delta::Removed(U256::ONE));
+    assert!(diff.0[&ADDR].storage.is_empty());
+}
